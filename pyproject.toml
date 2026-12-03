@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ghost-hunter"
+version = "0.1.0"
+description = "Ghost Hunter v0.1 - evidence-based defensive security review toolkit for repositories you own or are authorised to assess"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Ghost Chat Dev" }]
+keywords = ["security-review", "semgrep", "defensive-security", "cli"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ghost-hunter = "ghost_hunter.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
