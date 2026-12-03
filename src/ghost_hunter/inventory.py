@@ -279,9 +279,8 @@ def walk_inventory(
                     result.skipped.append(SkippedItem(rel, "excluded_dependency_dir"))
                 continue
             if matcher.ignored(rel, is_dir):
-                origin = "gitignore" if any(
-                    r.source == ".gitignore" and r.base == rel_dir for r in matcher._rules  # noqa: SLF001
-                ) else "config"
+                source = matcher.last_source(rel, is_dir) or ""
+                origin = "gitignore" if source.endswith(".gitignore") else "config"
                 result.skipped.append(
                     SkippedItem(rel, "ignored_by_gitignore" if origin == "gitignore" else "ignored_by_config")
                 )

@@ -231,6 +231,14 @@ class IgnoreMatcher:
                 decision = not rule.negated
         return decision
 
+    def last_source(self, rel_path: str, is_dir: bool) -> str | None:
+        """Source of the rule that decided this path (None when nothing matched)."""
+        source: str | None = None
+        for rule in self._rules:
+            if rule.matches(rel_path, is_dir):
+                source = rule.source
+        return source
+
     def matcher_for_subtree(self, base: str) -> "IgnoreMatcher":
         """Rules that apply inside ``base`` (used when walking subdirectories)."""
         return self
