@@ -14,22 +14,21 @@ promised as more than they are):
 * The same rule at the same location in a different repository scope differs.
 * Moving a finding to another line yields a new fingerprint: v0.1 does **not**
   do cross-revision semantic matching.
+* The scope is identified by its resolved folder path, so the same repository
+  cloned to another folder is another scope.
 """
 
 from __future__ import annotations
 
 import hashlib
-import re
 
 from . import FINGERPRINT_VERSION
 from .util import canonical_json
 
-_ID_SAFE = re.compile(r"[^A-Za-z0-9._:/-]+")
-
 
 def scope_id_for(scope_root: str) -> str:
     """Stable id for a canonicalised repository scope root path."""
-    digest = hashlib.sha256(scope_root.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(scope_root.encode("utf-8", "surrogateescape")).hexdigest()
     return "scope_" + digest[:16]
 
 
@@ -56,16 +55,10 @@ def fingerprint_for(
         int(end_line),
         int(end_col),
     ]
-    digest = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(canonical_json(payload).encode("utf-8", "surrogatepass")).hexdigest()
     return "fp1_" + digest[:32]
 
 
 def finding_id_for(fingerprint: str) -> str:
     """Human-usable finding id derived from the fingerprint (not random)."""
     return "GH-" + fingerprint.split("_", 1)[-1][:12].upper()
-
-
-def safe_slug(value: str, limit: int = 80) -> str:
-    """Slug used for filenames inside the workspace (evidence, imports)."""
-    slug = _ID_SAFE.sub("-", value).strip("-/.")
-    return (slug or "item")[:limit]

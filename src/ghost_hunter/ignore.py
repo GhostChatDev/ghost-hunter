@@ -1,251 +1,180 @@
-"""A self-written Git-style ignore matcher (no Git, no third-party packages).
+"""A small Git-style ignore matcher (never runs Git, no third-party packages).
 
-Supported (tested in ``tests/test_inventory.py``)
--------------------------------------------------
-* ``.gitignore`` files at any directory level inside the scope.
-* Blank lines and ``#`` comments.
-* ``!pattern`` negation, with later rules winning over earlier ones.
-* Trailing ``/`` (directory-only), leading ``/`` (anchored to the
-  ``.gitignore`` directory).
-* ``*`` and ``?`` (never crossing ``/``), ``**`` (crossing directories),
-  ``**/`` prefix, ``/**`` suffix, and single-character classes ``[abc]``,
-  ``[a-z]``, ``[!x]``.
+Supported, and compared with real Git in ``tests/test_ignore.py``:
+``.gitignore`` at any level, comments, ``!`` negation (last match wins),
+trailing ``/`` (folders only), a ``/`` at the start or in the middle (anchored
+to that ``.gitignore``), ``*``, ``?``, ``**/``, ``/**``, ``/**/``, classes such
+as ``[a-z]`` and ``[!x]``, and backslash escapes.
 
-Not supported (deliberately, and never claimed as compatible)
--------------------------------------------------------------
-* ``core.excludesFile`` / the user's global Git ignore file.
-* ``.git/info/exclude``.
-* Escaped trailing spaces and ``\\#``/``\\!`` escapes beyond a simple backslash.
-* Re-including a file inside a directory that is already excluded: excluded
-  directories are pruned during traversal (the same practical result as Git).
+Not supported: the user's global ignore file, ``.git/info/exclude``, POSIX
+classes such as ``[[:alpha:]]``, and tracked files (Git keeps showing a tracked
+file that matches a rule; this matcher does not know what is tracked).
+
+Patterns come from an untrusted repository, so each one is translated to a
+regex that cannot backtrack badly, and over-complex patterns are dropped and
+counted.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import PurePosixPath
 
-#: Directory names never traversed, before ignore rules are consulted.
+#: Folder names never entered, whatever the ignore rules say.
 DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset(
     {
-        ".git",
-        ".hg",
-        ".svn",
-        "node_modules",
-        "bower_components",
-        "vendor",
-        ".venv",
-        "venv",
-        ".tox",
-        ".eggs",
-        "__pycache__",
-        ".mypy_cache",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".gradle",
-        ".next",
-        ".nuxt",
-        "target",
-        "dist",
-        "build",
+        ".git", ".hg", ".svn", "node_modules", "bower_components", "vendor", ".venv", "venv",
+        ".tox", ".eggs", "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".gradle",
+        ".next", ".nuxt", "target", "dist", "build",
     }
 )
 
-#: Files that are dependency or environment metadata rather than project source.
-MANIFEST_NAMES: tuple[str, ...] = (
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "requirements.txt",
-    "Pipfile",
-    "poetry.lock",
-    "uv.lock",
-    "package.json",
-    "package-lock.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "tsconfig.json",
-    "go.mod",
-    "go.sum",
-    "Cargo.toml",
-    "Cargo.lock",
-    "Gemfile",
-    "Gemfile.lock",
-    "composer.json",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "Dockerfile",
-    "docker-compose.yml",
-    "docker-compose.yaml",
-    ".dockerignore",
-    "Makefile",
-    "justfile",
-    ".gitignore",
-    ".gitattributes",
-    ".nvmrc",
-    ".python-version",
-    ".tool-versions",
+MANIFEST_NAMES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock",
+        "poetry.lock", "uv.lock", "package.json", "package-lock.json", "pnpm-lock.yaml",
+        "yarn.lock", "tsconfig.json", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "Gemfile",
+        "Gemfile.lock", "composer.json", "composer.lock", "pom.xml", "build.gradle",
+        "build.gradle.kts", "Package.swift", "Dockerfile", "docker-compose.yml",
+        "docker-compose.yaml", "Makefile",
+    }
 )
 
-#: Configuration and CI files summarised in inventory (paths, never contents).
 CONFIG_PREFIXES: tuple[str, ...] = (
-    ".github/workflows/",
-    ".github/actions/",
-    ".gitlab-ci.yml",
-    ".circleci/",
-    ".devcontainer/",
-    ".editorconfig",
-    ".pre-commit-config.yaml",
-    "renovate.json",
-    ".github/dependabot.yml",
+    ".github/workflows/", ".github/actions/", ".github/dependabot.yml", ".gitlab-ci.yml",
+    ".circleci/", ".devcontainer/", ".pre-commit-config.yaml", "renovate.json",
 )
+
+MAX_PATTERN_CHARS = 256
+MAX_DOUBLE_STARS = 3
+MAX_RULES = 5_000
 
 
 @dataclass(frozen=True)
 class IgnoreRule:
-    base: str  # repository-relative directory the .gitignore lived in ("" = root)
-    pattern: str
+    base: str  # folder that held the .gitignore ("" = the scope root)
     regex: re.Pattern[str]
     negated: bool
     dir_only: bool
-    source: str  # which .gitignore file defined it (relative path)
+    source: str
 
     def matches(self, rel_path: str, is_dir: bool) -> bool:
         if self.dir_only and not is_dir:
             return False
-        candidate = rel_path
         if self.base:
-            prefix = self.base + "/"
-            if not candidate.startswith(prefix):
+            if not rel_path.startswith(self.base + "/"):
                 return False
-            candidate = candidate[len(prefix):]
-        return self.regex.fullmatch(candidate) is not None
+            rel_path = rel_path[len(self.base) + 1 :]
+        return self.regex.fullmatch(_bytewise(rel_path)) is not None
+
+
+def _bytewise(text: str) -> str:
+    """One character per UTF-8 byte: Git's ``?`` matches a byte, not a letter."""
+    return text.encode("utf-8", "surrogatepass").decode("latin-1")
+
+
+def _segment(segment: str) -> str:
+    """One path segment as a regex. Stars cannot cross ``/``.
+
+    Between two stars the first possible match is always good enough, so those
+    parts are atomic groups and cannot backtrack.
+    """
+    fixed: list[str] = [""]
+    i = 0
+    while i < len(segment):
+        ch = segment[i]
+        if ch == "*":
+            while i < len(segment) and segment[i] == "*":
+                i += 1
+            fixed.append("")
+            continue
+        if ch == "\\":
+            if i + 1 >= len(segment):
+                raise ValueError("pattern ends with a backslash")
+            fixed[-1] += re.escape(segment[i + 1])
+            i += 2
+            continue
+        if ch == "?":
+            fixed[-1] += "[^/]"
+        elif ch == "[":
+            end = segment.find("]", i + 2 + (segment[i + 1 : i + 2] in ("!", "^")))
+            if end == -1:
+                raise ValueError("unclosed character class")
+            body = segment[i + 1 : end]
+            if "[:" in body or "\\" in body:
+                raise ValueError("unsupported character class")
+            negate = body[:1] in ("!", "^")
+            body = (body[1:] if negate else body).replace("[", r"\[").replace("]", r"\]")
+            body = body.replace("^", r"\^").replace("&&", r"&\&").replace("||", r"|\|").replace("~~", r"~\~")
+            fixed[-1] += "(?!/)[" + ("^" if negate else "") + body + "]"
+            i = end
+        else:
+            fixed[-1] += re.escape(ch)
+        i += 1
+    if len(fixed) == 1:
+        return fixed[0]
+    middle = "".join(f"(?>[^/]*?{part})" for part in fixed[1:-1] if part)
+    return fixed[0] + middle + "[^/]*" + fixed[-1]
 
 
 def _translate(pattern: str) -> str:
-    """Translate one gitignore glob (already stripped of !, /, trailing /)."""
-    out: list[str] = []
-    i = 0
-    n = len(pattern)
-    anchored = pattern.startswith("/")
-    body = pattern[1:] if anchored else pattern
-    n = len(body)
-    if not anchored and "/" not in body:
-        # A bare name matches at any depth below the .gitignore directory.
-        out.append("(?:.*/)?")
-    while i < n:
-        ch = body[i]
-        if ch == "*":
-            if body.startswith("**", i):
-                # Consume the run of stars.
-                j = i
-                while j < n and body[j] == "*":
-                    j += 1
-                if j < n and body[j] == "/":
-                    out.append("(?:.*/)?")
-                    i = j + 1
-                else:
-                    out.append(".*")
-                    i = j
-            else:
-                out.append("[^/]*")
-                i += 1
-        elif ch == "?":
-            out.append("[^/]")
-            i += 1
-        elif ch == "[":
-            end = body.find("]", i + 1)
-            if end == -1:
-                out.append(re.escape(ch))
-                i += 1
-                continue
-            inner = body[i + 1 : end]
-            if inner.startswith("!"):
-                inner = "^" + inner[1:]
-            out.append("[" + inner.replace("\\", "\\\\") + "]")
-            i = end + 1
+    segments = pattern.split("/")
+    if segments[0] == "":  # leading slash: anchored
+        segments = segments[1:]
+    elif len(segments) == 1:  # a bare name matches at any depth
+        segments = ["**", *segments]
+    if segments.count("**") > MAX_DOUBLE_STARS:
+        raise ValueError("too many ** segments")
+    out = ""
+    for index, segment in enumerate(segments):
+        last = index == len(segments) - 1
+        if segment == "**":
+            out += ".+" if last else "(?:.*/)?"
         else:
-            out.append(re.escape(ch))
-            i += 1
-    return "".join(out)
+            out += _segment(segment) + ("" if last else "/")
+    return out
 
 
-def parse_ignore_lines(text: str, base: str, source: str) -> list[IgnoreRule]:
-    """Parse one ``.gitignore`` file's text into rules (bounded by the caller)."""
-    rules: list[IgnoreRule] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        negated = line.startswith("!")
-        if negated:
-            line = line[1:].strip()
-        if not line:
-            continue
-        dir_only = line.endswith("/")
-        if dir_only:
-            line = line.rstrip("/")
-        if not line:
-            continue
-        pattern = line
-        try:
-            regex = re.compile(_translate(pattern))
-        except re.error:
-            continue  # an unusable pattern is skipped, never fatal
-        rules.append(
-            IgnoreRule(
-                base=base,
-                pattern=pattern,
-                regex=regex,
-                negated=negated,
-                dir_only=dir_only,
-                source=source,
-            )
-        )
-    return rules
+def _strip_trailing_spaces(line: str) -> str:
+    stripped = line.rstrip(" ")
+    slashes = len(stripped) - len(stripped.rstrip("\\"))
+    return stripped + " " if stripped != line and slashes % 2 else stripped
 
 
 class IgnoreMatcher:
-    """Applies the collected rules; later (deeper) rules win."""
+    """Collected rules. Add a parent folder's rules before a child's."""
 
-    def __init__(self, rules: list[IgnoreRule] | None = None) -> None:
-        self._rules: list[IgnoreRule] = list(rules or ())
+    def __init__(self) -> None:
+        self._rules: list[IgnoreRule] = []
+        self.unusable = 0
 
-    def extend(self, rules: list[IgnoreRule]) -> None:
-        self._rules.extend(rules)
+    def add(self, text: str, base: str, source: str) -> None:
+        for raw in text.splitlines():
+            line = _strip_trailing_spaces(raw)
+            if not line or line.startswith("#"):
+                continue
+            negated = line.startswith("!")
+            line = line[1:] if negated else line
+            dir_only = line.endswith("/")
+            line = line[:-1] if dir_only else line
+            if not line:
+                continue
+            if len(line) > MAX_PATTERN_CHARS or len(self._rules) >= MAX_RULES:
+                self.unusable += 1
+                continue
+            try:
+                regex = re.compile(_translate(_bytewise(line)), re.S)
+            except (ValueError, re.error):
+                self.unusable += 1
+                continue
+            self._rules.append(IgnoreRule(base, regex, negated, dir_only, source))
 
-    def add_file(self, text: str, base: str, source: str) -> None:
-        self.extend(parse_ignore_lines(text, base, source))
-
-    @property
-    def rule_count(self) -> int:
-        return len(self._rules)
+    def deciding_source(self, rel_path: str, is_dir: bool) -> str | None:
+        """Source of the rule that excludes this path, or None when it is kept."""
+        for rule in reversed(self._rules):
+            if rule.matches(rel_path, is_dir):
+                return None if rule.negated else rule.source
+        return None
 
     def ignored(self, rel_path: str, is_dir: bool) -> bool:
-        """True when the final matching rule for this path is an exclude rule."""
-        decision = False
-        for rule in self._rules:
-            if rule.matches(rel_path, is_dir):
-                decision = not rule.negated
-        return decision
-
-    def last_source(self, rel_path: str, is_dir: bool) -> str | None:
-        """Source of the rule that decided this path (None when nothing matched)."""
-        source: str | None = None
-        for rule in self._rules:
-            if rule.matches(rel_path, is_dir):
-                source = rule.source
-        return source
-
-    def matcher_for_subtree(self, base: str) -> "IgnoreMatcher":
-        """Rules that apply inside ``base`` (used when walking subdirectories)."""
-        return self
-
-
-def path_is_excluded_dir(name: str, rel_path: str, extra: frozenset[str] = frozenset()) -> bool:
-    """Dependency/VCS directory check by name (fast, before rule evaluation)."""
-    if name in DEFAULT_EXCLUDED_DIRS or name in extra:
-        return True
-    return PurePosixPath(rel_path).name in DEFAULT_EXCLUDED_DIRS
+        return self.deciding_source(rel_path, is_dir) is not None

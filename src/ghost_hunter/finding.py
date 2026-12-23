@@ -1,300 +1,147 @@
-"""The finding record and its lifecycle.
-
-Separate fields, never blended: ``severity`` (how bad it would be) and
-``confidence`` (how sure we are the problem is real) are independent, and both
-are independent of ``status`` (how far the review has got).
-
-Lifecycle (the only allowed transitions; everything else is refused and the
-refusal is recorded as a *blocked* attempt in the audit history):
-
-    suspected  -> reproduced | confirmed | rejected
-    reproduced -> confirmed | rejected
-    confirmed  -> fixed | rejected
-    fixed      -> retested | rejected
-    retested   -> rejected          (a regression can be reopened to suspected)
-    rejected   -> suspected         (reopen, reason required)
-
-Rules enforced here, not by documentation:
-
-* An import always starts at ``suspected``; a scanner can never confirm.
-* ``confirmed`` requires at least one linked evidence reference **and** a
-  recorded reason.
-* ``retested`` requires a linked fix reference **and** a verification run whose
-  outcome is ``passed``. Failed, skipped and unavailable runs never count.
-* Every status change appends an audit entry; the history is never rewritten.
-"""
+"""The shape of a finding, however it arrives: from a scanner or added by hand."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from . import CHECK_STATES, CONFIDENCES, SEVERITIES, STATUSES, VERIFY_OUTCOMES
-from .errors import PolicyError, TransitionError, UsageError
-from .redact import redact_untrusted
-from .util import bounded_text, utc_now
+from . import SEVERITIES
+from .errors import UsageError
+from .fingerprint import finding_id_for, fingerprint_for
+from .paths import normalize_repo_path
+from .redact import clean_line
+from .store import Workspace
+from .util import int_in_range, required_text, utc_now
 
-ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
-    "suspected": ("reproduced", "confirmed", "rejected"),
-    "reproduced": ("confirmed", "rejected"),
-    "confirmed": ("fixed", "rejected"),
-    "fixed": ("retested", "rejected"),
-    "retested": ("rejected",),
-    "rejected": ("suspected", "confirmed", "fixed", "retested"),
-}
-
-#: Transitions that a reviewer may only take with supporting records.
-EVIDENCE_REQUIRED = frozenset({"confirmed"})
-FIX_REQUIRED = frozenset({"retested"})
-
-MAX_LIST_ITEMS = 40
-MAX_HISTORY = 500
-
-
-def _clean_list(values: Any, field: str) -> list[str]:
-    if values in (None, ""):
-        return []
-    if isinstance(values, str):
-        values = [values]
-    if not isinstance(values, list) or len(values) > MAX_LIST_ITEMS:
-        raise UsageError(f"{field} must be a list of at most {MAX_LIST_ITEMS} strings")
-    cleaned: list[str] = []
-    for item in values:
-        if not isinstance(item, str) or not item.strip():
-            raise UsageError(f"each {field} entry must be a nonempty string")
-        cleaned.append(bounded_text(redact_untrusted(item.strip()), 1000))
-    return cleaned
+NOT_ASSESSED = "not assessed"
+MANUAL_TOOL = "manual-review"
+MAX_LINE = 10_000_000
 
 
 def new_finding(
     *,
-    fingerprint: str,
-    finding_id: str,
     scope_id: str,
-    source_tool: str,
-    source_rule_id: str,
+    tool: str,
+    rule_id: str,
+    path: str,
+    start: tuple[int, int],
+    end: tuple[int, int],
     title: str,
+    description: str,
     category: str,
     severity: str,
     confidence: str,
-    locations: list[dict[str, Any]],
-    revision: str | None = None,
-    evidence: list[dict[str, Any]] | None = None,
-    tool_reference: dict[str, Any] | None = None,
-    prerequisites: list[str] | None = None,
-    impact: str = "",
-    reproduction: list[str] | None = None,
-    remediation: str = "",
-    limitations: list[str] | None = None,
-    scanner_severity_raw: str | None = None,
+    revision: str | None,
+    source: dict[str, Any],
+    limitation: str,
 ) -> dict[str, Any]:
-    """Build a normalised finding in the initial ``suspected`` state."""
-    if severity not in SEVERITIES:
-        raise UsageError(f"unknown severity {severity!r}")
-    if confidence not in CONFIDENCES:
-        raise UsageError(f"unknown confidence {confidence!r}")
+    """A ``suspected`` finding with cleaned text. ``path`` must be normalised already."""
+    fingerprint = fingerprint_for(
+        scope_id=scope_id,
+        source_tool=tool,
+        rule_id=rule_id,
+        path=path,
+        start_line=start[0],
+        start_col=start[1],
+        end_line=end[0],
+        end_col=end[1],
+    )
     now = utc_now()
-    finding: dict[str, Any] = {
-        "id": finding_id,
+    return {
+        "id": finding_id_for(fingerprint),
         "fingerprint": fingerprint,
-        "title": title,
-        "category": category,
+        "scope_id": scope_id,
+        "revision": revision,
+        "title": clean_line(title, 200),
+        "description": clean_line(description, 2000),
+        "category": clean_line(category, 80),
         "severity": severity,
         "confidence": confidence,
         "status": "suspected",
-        "scope_id": scope_id,
-        "revision": revision,
-        "source": {
-            "tool": source_tool,
-            "rule_id": source_rule_id,
-            "severity_raw": scanner_severity_raw,
-            "reference": tool_reference or {},
-        },
-        "locations": locations,
-        "prerequisites": _clean_list(prerequisites, "prerequisites"),
-        "impact": bounded_text(redact_untrusted(impact), 2000) if impact else "",
-        "reproduction": _clean_list(reproduction, "reproduction"),
-        "remediation": bounded_text(redact_untrusted(remediation), 2000) if remediation else "",
-        "limitations": _clean_list(limitations, "limitations"),
-        "evidence": list(evidence or []),
-        "verification_runs": [],
-        "fix": None,
-        "history": [
+        "source": {"tool": tool, "rule_id": clean_line(rule_id, 500), **source},
+        "locations": [
             {
-                "at": now,
-                "from": None,
-                "to": "suspected",
-                "actor": "import",
-                "reason": "Imported from scanner output; not yet verified.",
-                "evidence_ids": [],
-                "verification_id": None,
-                "fix_id": None,
+                "path": clean_line(path, 600),
+                "start_line": start[0],
+                "start_col": start[1],
+                "end_line": end[0],
+                "end_col": end[1],
             }
         ],
+        # Only a reviewer can fill these; a scanner's guess is not an assessment.
+        "prerequisites": NOT_ASSESSED,
+        "impact": NOT_ASSESSED,
+        "reproduction": NOT_ASSESSED,
+        "remediation": NOT_ASSESSED,
+        "limitations": [limitation],
+        "import_provenance": None,
+        "notes": [],
+        "evidence": [],
+        "verifications": [],
+        "fixes": [],
+        "history": [],
         "created_at": now,
         "updated_at": now,
     }
-    return finding
 
 
-def evidence_reference(
+def insert_finding(ws: Workspace, finding: dict[str, Any], actor: str, reason: str) -> None:
+    """Add a finding that is not in the workspace yet, with its first history entry."""
+    if finding["id"] in ws.state["findings"]:  # 48-bit collision: use the full fingerprint
+        finding["id"] = "GH-" + finding["fingerprint"].split("_", 1)[1].upper()
+    finding["history"].append(
+        {
+            "from": None,
+            "to": "suspected",
+            "at": finding["created_at"],
+            "actor": actor,
+            "reason": reason,
+            "evidence_ids": [],
+            "fix_id": None,
+            "verification_id": None,
+            "sequence": ws.next_sequence(),
+        }
+    )
+    ws.state["findings"][finding["id"]] = finding
+
+
+def add_manual(
+    ws: Workspace,
+    scope: dict[str, Any],
     *,
-    evidence_id: str,
-    kind: str,
-    summary: str,
-    path: str | None = None,
-    sha256: str | None = None,
-    redacted: bool = True,
-    actor: str = "reviewer",
-) -> dict[str, Any]:
-    """A redacted pointer to support, never a copy of a credential."""
-    cleaned_summary = bounded_text(redact_untrusted(summary, escape_markdown=False), 2000)
-    if redact_untrusted(summary) != summary:
-        redacted = True
-    return {
-        "id": evidence_id,
-        "kind": kind,
-        "summary": cleaned_summary,
-        "path": path,
-        "sha256": sha256,
-        "redacted": redacted,
-        "recorded_at": utc_now(),
-        "recorded_by": bounded_text(redact_untrusted(actor), 64),
-    }
-
-
-def verification_run(
-    *,
-    run_id: str,
-    check: str,
-    outcome: str,
-    detail: str,
-    command: str | None = None,
-    actor: str = "reviewer",
-) -> dict[str, Any]:
-    """One recorded verification attempt. Only ``passed`` can ever count."""
-    if outcome not in VERIFY_OUTCOMES:
-        raise UsageError(f"verification outcome must be one of {', '.join(VERIFY_OUTCOMES)}")
-    return {
-        "id": run_id,
-        "check": bounded_text(redact_untrusted(check), 200),
-        "outcome": outcome,
-        "counts_as_passed": outcome == "passed",
-        "detail": bounded_text(redact_untrusted(detail), 2000),
-        "command": bounded_text(redact_untrusted(command), 500) if command else None,
-        "at": utc_now(),
-        "actor": bounded_text(redact_untrusted(actor), 64),
-    }
-
-
-def passing_runs(finding: dict[str, Any]) -> list[dict[str, Any]]:
-    """Verification runs that genuinely passed (never failed/skipped/unavailable)."""
-    return [
-        run
-        for run in finding.get("verification_runs", [])
-        if run.get("outcome") == "passed" and run.get("counts_as_passed") is True
-    ]
-
-
-def transition(
-    finding: dict[str, Any],
-    target: str,
-    *,
-    actor: str,
+    guide: str,
+    title: str,
+    path: str,
+    line: int,
+    severity: str,
+    revision: str | None,
     reason: str,
-    fix: dict[str, Any] | None = None,
-    verification_id: str | None = None,
 ) -> dict[str, Any]:
-    """Apply a status change or raise; the history entry is appended on success."""
-    if target not in STATUSES:
-        raise UsageError(f"unknown status {target!r}")
-    current = finding["status"]
-    reason_text = (reason or "").strip()
-    if not reason_text:
-        raise PolicyError("a recorded reason is required for every status change")
-    allowed = ALLOWED_TRANSITIONS.get(current, ())
-    if target not in allowed:
-        raise TransitionError(
-            f"status transition {current} -> {target} is not allowed "
-            f"(allowed from {current}: {', '.join(allowed) or 'none'})"
-        )
-    evidence_ids = [item["id"] for item in finding.get("evidence", [])]
-    if target in EVIDENCE_REQUIRED and not evidence_ids:
-        raise PolicyError(
-            "confirming a finding requires at least one recorded evidence reference"
-        )
-    if target in FIX_REQUIRED:
-        if not finding.get("fix"):
-            raise PolicyError("retesting requires a linked fix reference")
-        run = _select_run(finding, verification_id)
-        if run is None or run.get("outcome") != "passed":
-            raise PolicyError(
-                "retesting requires a verification run with outcome 'passed'; "
-                "failed, skipped and unavailable runs never count"
-            )
-    if target == "rejected" and len(reason_text) < 10:
-        raise PolicyError("rejecting a finding requires a reason of at least 10 characters")
-    for control in ("\x00",):
-        if control in reason_text:
-            raise UsageError("reason contains a NUL byte")
-    entry = {
-        "at": utc_now(),
-        "from": current,
-        "to": target,
-        "actor": bounded_text(redact_untrusted(actor), 64),
-        "reason": bounded_text(redact_untrusted(reason_text), 2000),
-        "evidence_ids": evidence_ids,
-        "verification_id": verification_id if target in FIX_REQUIRED else None,
-        "fix_id": (fix or {}).get("id"),
-    }
-    finding["status"] = target
-    finding["updated_at"] = entry["at"]
-    if fix:
-        finding["fix"] = fix
-    finding.setdefault("history", []).append(entry)
-    if len(finding["history"]) > MAX_HISTORY:
-        del finding["history"][0 : len(finding["history"]) - MAX_HISTORY]
-    return entry
-
-
-def _select_run(finding: dict[str, Any], verification_id: str | None) -> dict[str, Any] | None:
-    runs = finding.get("verification_runs", [])
-    if verification_id:
-        for run in runs:
-            if run.get("id") == verification_id:
-                return run
-        return None
-    passed = passing_runs(finding)
-    return passed[-1] if passed else None
-
-
-def add_verification(finding: dict[str, Any], run: dict[str, Any]) -> None:
-    """Attach a verification run (never changes status by itself)."""
-    runs = finding.setdefault("verification_runs", [])
-    if any(existing.get("id") == run.get("id") for existing in runs):
-        raise UsageError(f"verification id {run.get('id')} already exists for this finding")
-    runs.append(run)
-    finding["updated_at"] = run["at"]
-
-
-def add_evidence(finding: dict[str, Any], evidence: dict[str, Any]) -> None:
-    """Attach an evidence reference (never changes status by itself)."""
-    items = finding.setdefault("evidence", [])
-    if any(existing.get("id") == evidence.get("id") for existing in items):
-        raise UsageError(f"evidence id {evidence.get('id')} already exists for this finding")
-    items.append(evidence)
-    finding["updated_at"] = evidence["recorded_at"]
-
-
-def check_state_line(name: str, state: str, detail: str) -> dict[str, str]:
-    """A review check outcome; only ``completed`` belongs in a passed count."""
-    if state not in CHECK_STATES:
-        raise UsageError(f"check state must be one of {', '.join(CHECK_STATES)}")
-    return {"name": name, "state": state, "detail": bounded_text(redact_untrusted(detail), 1000)}
-
-
-def summarise_statuses(findings: list[dict[str, Any]]) -> dict[str, int]:
-    counts = {status: 0 for status in STATUSES}
-    for finding in findings:
-        status = finding.get("status", "suspected")
-        counts[status] = counts.get(status, 0) + 1
-    return counts
+    """Record something a person or an agent found by reading the code."""
+    if severity not in SEVERITIES:
+        raise UsageError(f"--severity must be one of {', '.join(SEVERITIES)}")
+    why = required_text(reason, "--reason")
+    name = required_text(title, "--title", 200)
+    rule = required_text(guide, "--guide", 80)
+    position = int_in_range(line, "--line", 1, MAX_LINE)
+    finding = new_finding(
+        scope_id=scope["scope_id"],
+        tool=MANUAL_TOOL,
+        # The title belongs to the identity: one line can have two problems.
+        rule_id=f"{rule}: {name}",
+        path=normalize_repo_path(path),
+        start=(position, 1),
+        end=(position, 1),
+        title=name,
+        description=why,
+        category=rule,
+        severity=severity,
+        confidence="unknown",
+        revision=revision,
+        source={"severity_label": None, "confidence_label": None, "cwe": [], "owasp": [], "references": []},
+        limitation="Added by hand. The severity is the reviewer's own view.",
+    )
+    for known in ws.state["findings"].values():
+        if known["fingerprint"] == finding["fingerprint"]:
+            raise UsageError(f"this finding is already recorded as {known['id']}")
+    insert_finding(ws, finding, clean_line(ws.config.actor, 64), why)
+    return finding

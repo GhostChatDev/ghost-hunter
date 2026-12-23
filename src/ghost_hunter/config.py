@@ -14,23 +14,21 @@ repository's own configuration as trusted product configuration.
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import CONFIG_SCHEMA_VERSION, SEVERITIES
-from .errors import ConfigError
-from .paths import read_bounded_bytes
-from .redact import redact
+from .errors import ConfigError, UsageError
+from .paths import assert_managed, read_bounded_text
+from .redact import clean_line
+from .util import strict_json
 
 WORKSPACE_DIRNAME = ".ghost-hunter"
 CONFIG_FILENAME = "config.json"
 STATE_FILENAME = "state.json"
 EVIDENCE_DIRNAME = "evidence"
-IMPORTS_DIRNAME = "imports"
-REPORTS_DIRNAME = "reports"
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_CONFIG_IGNORE_PATTERNS = 200
@@ -101,36 +99,18 @@ _INT_FIELDS = {
 _STR_FIELDS = {"workspace_name": 64, "actor": 64}
 
 
-def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    seen: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in seen:
-            raise ConfigError(f"duplicate configuration key: {redact(str(key))[:40]}")
-        seen[key] = value
-    return seen
-
-
-def parse_config(data: bytes) -> Config:
-    """Parse and validate configuration bytes; never mutate state first."""
-    if len(data) > MAX_CONFIG_BYTES:
-        raise ConfigError(f"configuration exceeds {MAX_CONFIG_BYTES} bytes")
+def parse_config(text: str) -> Config:
+    """Parse and validate configuration text; raises before anything is changed."""
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ConfigError("configuration is not valid UTF-8") from exc
-    try:
-        raw = json.loads(text, object_pairs_hook=_no_duplicate_keys)
-    except json.JSONDecodeError as exc:
-        raise ConfigError(
-            f"configuration is not valid JSON (line {exc.lineno}, column {exc.colno})"
-        ) from exc
+        raw = strict_json(text)
+    except UsageError as exc:
+        raise ConfigError(f"workspace configuration: {exc.message}") from exc
     if not isinstance(raw, dict):
         raise ConfigError("configuration must be a JSON object")
     version = raw.get("schema_version")
-    if version != CONFIG_SCHEMA_VERSION:
+    if isinstance(version, bool) or version != CONFIG_SCHEMA_VERSION:
         raise ConfigError(
-            f"unsupported configuration schema_version {version!r}; "
-            f"this build supports {CONFIG_SCHEMA_VERSION}"
+            f"unsupported configuration schema_version; this build supports {CONFIG_SCHEMA_VERSION}"
         )
     cfg = Config()
     for name, (low, high) in _INT_FIELDS.items():
@@ -153,8 +133,8 @@ def parse_config(data: bytes) -> Config:
         for item in patterns:
             if not isinstance(item, str) or not item.strip() or len(item) > 256:
                 raise ConfigError("each ignore pattern must be a nonempty string under 256 characters")
-            if "\x00" in item:
-                raise ConfigError("ignore pattern contains a NUL byte")
+            if "\x00" in item or "\n" in item:
+                raise ConfigError("an ignore pattern contains a NUL byte or a line break")
             cleaned.append(item.strip())
         cfg.ignore_patterns = cleaned
     if "default_severity" in raw:
@@ -165,17 +145,13 @@ def parse_config(data: bytes) -> Config:
     known = {"schema_version", "default_severity", *_INT_FIELDS, *_STR_FIELDS, "ignore_patterns"}
     unknown = sorted(set(raw) - known)
     if unknown:
-        raise ConfigError("unknown configuration keys: " + ", ".join(unknown[:10]))
+        raise ConfigError("unknown configuration keys: " + ", ".join(clean_line(key, 40) for key in unknown[:10]))
     return cfg
 
 
 def load_config(workspace: Path) -> Config:
-    """Read ``<workspace>/config.json`` (workspace must already exist)."""
-    path = workspace / CONFIG_FILENAME
-    if not workspace.is_dir():
-        raise ConfigError(
-            f"workspace not found: {workspace.name} (run 'ghost-hunter init' first)"
-        )
+    """Read ``<workspace>/config.json`` from an existing workspace."""
+    path = assert_managed(workspace, workspace / CONFIG_FILENAME)
     if not path.is_file():
-        raise ConfigError("workspace configuration is missing (run 'ghost-hunter init')")
-    return parse_config(read_bounded_bytes(path, MAX_CONFIG_BYTES))
+        raise ConfigError("no Ghost Hunter workspace here (run 'ghost-hunter init' first)")
+    return parse_config(read_bounded_text(path, MAX_CONFIG_BYTES))

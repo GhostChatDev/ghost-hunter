@@ -1,13 +1,11 @@
 """Best-effort secret redaction and untrusted-text sanitising.
 
-Redaction runs **before persistence and before output** on every string that
-came from a scanner, a repository file name, a user-supplied reason or an
-evidence file. It is deliberately conservative (it would rather over-redact a
-harmless number than leak a key) but it is *best effort*: it cannot promise to
-remove every secret or personal datum. Exports should still be reviewed by a
-human before they are shared.
+Order matters and is always the same: control characters go first (so a secret
+cannot be hidden by splitting it), then secrets, and Markdown escaping last (an
+escaped ``ghp\\_...`` would no longer look like a token).
 
-Only obviously fake credentials are used in the tests and fixtures.
+It would rather hide a harmless value than leak a key, but it is *best effort*:
+a password in ordinary prose is not recognised. Review exports before sharing.
 """
 
 from __future__ import annotations
@@ -15,75 +13,118 @@ from __future__ import annotations
 import re
 from typing import Final
 
+from . import SECURE_CLAIM
+
 REDACTED: Final = "[REDACTED]"
 
-_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    (
-        "private_key_block",
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-            re.S,
-        ),
-    ),
-    ("openai_style_key", re.compile(r"\b(?:sk|rk)-[A-Za-z0-9_\-]{16,}")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
-    ("aws_access_key_id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("aws_secret_access_key", re.compile(r"(?i)aws_secret_access_key\s*[=:]\s*\S+")),
-    ("slack_token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}")),
-    ("stripe_key", re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}")),
-    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
-    ("authorization_header", re.compile(r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)?\s*[^\s'\"]{6,}")),
-    ("cookie_header", re.compile(r"(?i)\b(?:set-)?cookie\s*:\s*[^\n'\"]{6,}")),
-    (
-        "secret_assignment",
-        re.compile(
-            r"(?i)\b(?:api[_-]?key|secret|password|passwd|pwd|token|access[_-]?key|"
-            r"client[_-]?secret|private[_-]?key)\b\s*[:=]\s*['\"]?[^\s'\"]{6,}['\"]?"
-        ),
-    ),
-    ("url_userinfo", re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]{1,64}:[^\s/@]{1,64}@")),
-    ("email_address", re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,64}\.[A-Za-z]{2,12}\b")),
+_VALUE = r"(?:\[REDACTED\]|\"[^\"\n]{1,512}\"?|'[^'\n]{1,512}'?|[^\s'\",;]{3,})"
+_NAMES = (
+    r"(?:api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|encryption[_-]?key|"
+    r"signing[_-]?key|secret|passwd|password|passphrase|pwd|token|credentials?)"
 )
 
-#: URL user information keeps the scheme but loses the credentials.
-_URL_USERINFO_SUB = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/:@]{1,64}:[^\s/@]{1,64}@")
-#: Terminal escapes are removed so output cannot rewrite the reviewer's terminal.
-_TERMINAL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-_]")
-_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-#: HTML/XML tags and auto-linking are neutralised in imported text.
-_HTML_TAG = re.compile(r"<\s*/?\s*(?:script|iframe|img|a|svg|object|embed|link|style)\b[^>]*>", re.I)
-_HTML_ANY = re.compile(r"</?[A-Za-z][^>]{0,200}>")
+#: (name, pattern, replacement). Documented in docs/redaction.md.
+PATTERNS: Final[tuple[tuple[str, re.Pattern[str], str], ...]] = (
+    # An unterminated block is removed to the end of the text.
+    (
+        "private key block",
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+            r"(?:.*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|.*)",
+            re.S,
+        ),
+        REDACTED,
+    ),
+    (
+        "URL credentials",
+        re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,20}://)[^\s/@]{1,256}@"),
+        r"\1" + REDACTED + "@",
+    ),
+    (
+        "authorization header",
+        re.compile(
+            r"(?i)\b((?:proxy-)?authorization['\"]?\s{0,4}[:=])\s{0,4}['\"]?"
+            r"(?:(?:basic|bearer|digest|token|negotiate|ntlm|apikey|aws4-hmac-sha256)\b[^\n]{0,4096}"
+            r"|[^\s'\"]{12,})"
+        ),
+        r"\1 " + REDACTED,
+    ),
+    (
+        "cookie header",
+        re.compile(r"(?i)\b((?:set-)?cookie['\"]?\s{0,4}:)[^\n=]{1,256}=[^\n]{0,4096}"),
+        r"\1 " + REDACTED,
+    ),
+    ("bearer token", re.compile(r"(?i)\b(bearer)\s{1,4}[A-Za-z0-9._~+/=-]{8,}"), r"\1 " + REDACTED),
+    ("sk- style key", re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}"), REDACTED),
+    ("GitHub token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"), REDACTED),
+    ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}"), REDACTED),
+    ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), REDACTED),
+    ("Hugging Face token", re.compile(r"\bhf_[A-Za-z0-9]{20,}"), REDACTED),
+    ("AWS access key id", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"), REDACTED),
+    ("Slack token", re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}"), REDACTED),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), REDACTED),
+    ("Stripe key", re.compile(r"\b[srp]k_(?:live|test)_[A-Za-z0-9]{10,}"), REDACTED),
+    (
+        "JSON Web Token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{0,})?"),
+        REDACTED,
+    ),
+    # Matches DB_PASSWORD=..., "client_secret": "...", secretKey: ...
+    (
+        "secret assignment",
+        re.compile(r"(?i)(" + _NAMES + r"[\w-]{0,32}['\"]?\s{0,8}(?::=|=>|={1,3}|:)\s{0,8})" + _VALUE),
+        r"\1" + REDACTED,
+    ),
+    (
+        "email address",
+        re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,6}\b"),
+        REDACTED,
+    ),
+)
+
+_TERMINAL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]?")
+_INVISIBLE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
+)
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_CLAIM = re.compile(re.escape(SECURE_CLAIM.rstrip(".")).replace(r"\ ", r"\s+"), re.I)
+_MARKDOWN = re.compile(r"([\\`*_{}\[\]()#+\-.!|>~:@])")
+
+
+def sanitize(text: str) -> str:
+    """Remove terminal escapes, control, invisible and bidirectional characters."""
+    out = text.replace("\r\n", "\n").replace("\r", "\n")
+    out = _INVISIBLE.sub("", _TERMINAL.sub("", out))
+    return _SURROGATE.sub("\ufffd", out)
 
 
 def redact(text: str) -> str:
-    """Return ``text`` with best-effort credential and PII redaction applied."""
-    if not text:
-        return text
-    out = _TERMINAL.sub("", text)
-    out = _URL_USERINFO_SUB.sub(lambda m: m.group(1) + REDACTED + "@", out)
-    for _name, pattern in _PATTERNS:
-        out = pattern.sub(REDACTED, out)
-    return out
+    """Replace recognised credentials and email addresses."""
+    for _name, pattern, replacement in PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
 
 
-def sanitize_untrusted(text: str, *, escape_markdown: bool = False) -> str:
-    """Neutralise control sequences, HTML tags; optionally escape Markdown."""
-    out = _TERMINAL.sub("", text)
-    out = _CONTROL.sub("", out)
-    out = _HTML_TAG.sub("[removed-html]", out)
-    out = _HTML_ANY.sub("[removed-html]", out)
-    if escape_markdown:
-        out = re.sub(r"([\\`*_{}\[\]()#+\-.!|>~])", r"\\\1", out)
-    return out
+def clean(text: str) -> str:
+    """The pipeline used before anything untrusted is stored or printed."""
+    return redact(sanitize(text))
 
 
-def redact_untrusted(text: str, *, escape_markdown: bool = False) -> str:
-    """The pipeline used on every imported or user-supplied string."""
-    return redact(sanitize_untrusted(text, escape_markdown=escape_markdown))
+def clean_line(text: str, limit: int = 600) -> str:
+    """``clean`` for a single-line value: whitespace collapsed, length bounded."""
+    out = " ".join(clean(text).split())
+    return out if len(out) <= limit else out[:limit] + "...[truncated]"
 
 
-def looks_secret_free(text: str) -> bool:
-    """True when no pattern matched; used only for tests and doctor hints."""
-    return redact(text) == text
+def drop_claim(text: str) -> str:
+    """A report must never say the repository is secure, not even in a quote."""
+    return _CLAIM.sub("[claim removed]", text)
+
+
+def markdown(text: object, limit: int = 600) -> str:
+    """Untrusted text as inert Markdown: no links, images, HTML or headings."""
+    if text is None:
+        return ""
+    out = drop_claim(clean_line(str(text), limit))
+    out = out.replace("&", "&amp;").replace("<", "&lt;")
+    return _MARKDOWN.sub(r"\\\1", out)

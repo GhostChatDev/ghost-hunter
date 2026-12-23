@@ -1,18 +1,11 @@
 """Inventory a local repository without executing any of its code.
 
-What inventory does: walks the scope with ``os.scandir`` (never following
-symlinks), applies Git-style ignore rules, collects file metadata (paths, sizes,
-language guess, manifests, CI/config files), and records *why* content was
-skipped. It reads at most a small sample of each file to decide whether the file
-is binary.
+It walks the scope (never following symlinks), applies ignore rules, and records
+metadata: paths of manifests and CI files, counts, languages, and *why* content
+was skipped. It opens a file only to read a 1 KiB sample (is it binary?) or a
+``.gitignore``. It never prints or stores file contents.
 
-What inventory never does: import the target's modules, run its hooks,
-installers, build scripts or tests, resolve network references, print or store
-file contents, or extract secrets. Secret-looking *file names* are only ever
-reported after redaction.
-
-Findings are **not** produced here: inventory is context for human review and a
-checked "what did we actually look at" record for reports.
+Inventory is a record of what was looked at. It is not a vulnerability detector.
 """
 
 from __future__ import annotations
@@ -20,24 +13,28 @@ from __future__ import annotations
 import os
 import re
 import stat
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .config import Config
+from .errors import GhostHunterError
 from .fingerprint import scope_id_for
-from .ignore import (
-    CONFIG_PREFIXES,
-    MANIFEST_NAMES,
-    IgnoreMatcher,
-    parse_ignore_lines,
-    path_is_excluded_dir,
+from .gitmeta import read_revision
+from .ignore import CONFIG_PREFIXES, DEFAULT_EXCLUDED_DIRS, MANIFEST_NAMES, IgnoreMatcher
+from .paths import (
+    canonical_root,
+    has_unsafe_characters,
+    looks_binary,
+    open_regular,
+    read_bounded_bytes,
 )
-from .paths import canonical_root, looks_binary, normalize_repo_path
+from .redact import clean_line
 from .util import utc_now
 
 SAMPLE_BYTES = 1024
 MAX_IGNORE_FILE_BYTES = 64 * 1024
+#: Lists in the result are bounded; the counts always cover everything seen.
+MAX_LISTED = 200
 
 _LANGUAGE_BY_SUFFIX: dict[str, str] = {
     ".py": "Python",
@@ -89,279 +86,181 @@ _LANGUAGE_BY_SUFFIX: dict[str, str] = {
 }
 
 _SENSITIVE_NAME = re.compile(
-    r"(?i)(?:\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$|id_rsa|id_ed25519|"
-    r"\.npmrc$|\.pypirc$|\.netrc$|credentials|secrets?\.(?:json|ya?ml|toml|env))"
+    r"(?i)(?:^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$|^id_(?:rsa|dsa|ecdsa|ed25519)$|"
+    r"^\.npmrc$|^\.pypirc$|^\.netrc$|^credentials(?:\.|$)|^secrets?\.(?:json|ya?ml|toml|env)$)"
 )
-
-SKIP_REASONS = (
-    "ignored_by_gitignore",
-    "ignored_by_config",
-    "excluded_dependency_dir",
-    "symlink_skipped",
-    "binary_file",
-    "oversized_file",
-    "special_file",
-    "depth_limit",
-    "file_count_limit",
-    "byte_budget_limit",
-    "unreadable",
-)
-
-
-@dataclass
-class SkippedItem:
-    path: str
-    reason: str
-    detail: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        out = {"path": self.path, "reason": self.reason}
-        if self.detail:
-            out["detail"] = self.detail
-        return out
-
-
-@dataclass
-class InventoryResult:
-    scope_root: str
-    scope_id: str
-    generated_at: str = field(default_factory=utc_now)
-    revision: str | None = None
-    counts: dict[str, int] = field(default_factory=dict)
-    languages: dict[str, int] = field(default_factory=dict)
-    manifests: list[str] = field(default_factory=list)
-    configs: list[str] = field(default_factory=list)
-    sensitive_like_names: list[str] = field(default_factory=list)
-    directories: int = 0
-    total_bytes: int = 0
-    skipped: list[SkippedItem] = field(default_factory=list)
-    ignored_rule_sources: list[str] = field(default_factory=list)
-    limits: dict[str, int] = field(default_factory=dict)
-
-    def skip_counts(self) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for item in self.skipped:
-            out[item.reason] = out.get(item.reason, 0) + 1
-        return out
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "scope_root": self.scope_root,
-            "scope_id": self.scope_id,
-            "revision": self.revision,
-            "revision_source": "not inspected (v0.1 does not run git)" if not self.revision else "workspace state",
-            "generated_at": self.generated_at,
-            "counts": dict(sorted(self.counts.items())),
-            "languages": dict(sorted(self.languages.items())),
-            "directories": self.directories,
-            "total_bytes": self.total_bytes,
-            "manifests": list(self.manifests),
-            "configs": list(self.configs),
-            "sensitive_like_names": list(self.sensitive_like_names),
-            "ignored_rule_sources": list(self.ignored_rule_sources),
-            "limits": dict(self.limits),
-            "skipped": [s.to_dict() for s in self.skipped],
-            "skipped_summary": dict(sorted(self.skip_counts().items())),
-            "limitations": [
-                "No repository code was executed.",
-                "No file contents are printed or stored by inventory.",
-                "Binary detection uses a 1 KiB sample; a text file with unusual bytes can be misclassified.",
-                "Git ignores global excludesFile and .git/info/exclude.",
-                "Ignored directories are pruned, so a negated rule cannot re-include files inside them.",
-            ],
-        }
 
 
 def _language_for(name: str) -> str:
     lower = name.lower()
     if lower in ("dockerfile", "containerfile"):
         return "Dockerfile"
-    suffix = os.path.splitext(lower)[1]
-    return _LANGUAGE_BY_SUFFIX.get(suffix, "Other")
+    return _LANGUAGE_BY_SUFFIX.get(os.path.splitext(lower)[1], "Other")
 
 
-def _read_ignore_file(path: Path) -> str | None:
+def _sample(path: Path) -> bytes:
+    fd = open_regular(path)
     try:
-        st = path.lstat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_IGNORE_FILE_BYTES:
-        return None
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if b"\x00" in data:
-        return None
-    return data.decode("utf-8", errors="replace")
+        return os.read(fd, SAMPLE_BYTES)
+    finally:
+        os.close(fd)
 
 
-def _is_sample_binary(path: Path) -> bool:
-    try:
-        with open(path, "rb") as handle:
-            sample = handle.read(SAMPLE_BYTES)
-    except OSError:
-        return False
-    return looks_binary(sample)
+class _Walk:
+    """Counters and bounded lists for one inventory run."""
 
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.matcher = IgnoreMatcher()
+        self.files = 0
+        self.directories = 0
+        self.total_bytes = 0
+        self.languages: dict[str, int] = {}
+        self.lists: dict[str, list[str]] = {"manifests": [], "configs": [], "sensitive_names": []}
+        self.skip_counts: dict[str, int] = {}
+        self.skipped: list[dict[str, str]] = []
+        self.stopped: str | None = None
 
-def walk_inventory(
-    repo: str | Path,
-    config: Config,
-    *,
-    revision: str | None = None,
-    now: str | None = None,
-) -> InventoryResult:
-    """Walk ``repo`` and return metadata only. Raises on an unusable root."""
-    root = canonical_root(repo)
-    scope_root = str(root)
-    scope_id = scope_id_for(scope_root)
-    result = InventoryResult(
-        scope_root=scope_root,
-        scope_id=scope_id,
-        revision=revision,
-        generated_at=now or utc_now(),
-        limits={
-            "max_file_bytes": config.max_file_bytes,
-            "max_files": config.max_files,
-            "max_total_bytes": config.max_total_bytes,
-            "max_depth": config.max_depth,
-        },
-    )
+    def skip(self, rel: str, reason: str) -> None:
+        self.skip_counts[reason] = self.skip_counts.get(reason, 0) + 1
+        if len(self.skipped) < MAX_LISTED:
+            self.skipped.append({"path": clean_line(rel, 300), "reason": reason})
 
-    matcher = IgnoreMatcher()
-    for index, pattern in enumerate(config.ignore_patterns):
-        matcher.extend(parse_ignore_lines(pattern, "", f"config:{index}"))
-    root_gitignore = root / ".gitignore"
-    text = _read_ignore_file(root_gitignore)
-    if text is not None:
-        matcher.add_file(text, "", ".gitignore")
-        result.ignored_rule_sources.append(".gitignore")
+    def note(self, key: str, rel: str) -> None:
+        self.lists[key].append(clean_line(rel, 300))
 
-    stack: list[tuple[Path, str, int]] = [(root, "", 0)]
-    files_seen = 0
-    while stack:
-        directory, rel_dir, depth = stack.pop()
+    def file(self, path: Path, name: str, rel: str, size: int) -> None:
+        # Named before any skip: an oversized or binary key file still matters.
+        if _SENSITIVE_NAME.search(name):
+            self.note("sensitive_names", rel)
+        if size > self.config.max_file_bytes:
+            return self.skip(rel, "oversized_file")
+        if self.total_bytes + size > self.config.max_total_bytes:
+            return self.skip(rel, "byte_budget_limit")
         try:
-            entries = sorted(os.scandir(directory), key=lambda e: e.name)
-        except OSError:
-            result.skipped.append(SkippedItem(rel_dir or ".", "unreadable"))
-            continue
-        if depth > 0:
-            result.directories += 1
-        if depth >= config.max_depth:
-            for entry in entries:
-                try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    is_dir = False
-                if is_dir:
-                    rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
-                    result.skipped.append(SkippedItem(rel, "depth_limit"))
-                    result.directories += 1
-            continue
-        child_dirs: list[tuple[Path, str, int]] = []
-        for entry in entries:
-            rel = normalize_repo_path(f"{rel_dir}/{entry.name}" if rel_dir else entry.name)
-            depth_of = depth + 1
+            binary = looks_binary(_sample(path))
+        except (GhostHunterError, OSError):
+            return self.skip(rel, "unreadable")
+        if binary:
+            return self.skip(rel, "binary_file")
+        self.files += 1
+        self.total_bytes += size
+        language = _language_for(name)
+        self.languages[language] = self.languages.get(language, 0) + 1
+        if name in MANIFEST_NAMES:
+            self.note("manifests", rel)
+        if rel.startswith(CONFIG_PREFIXES):
+            self.note("configs", rel)
+        return None
+
+    def load_ignore(self, directory: Path, rel_dir: str) -> None:
+        path = directory / ".gitignore"
+        if not path.exists() or path.is_symlink():
+            return
+        try:
+            text = read_bounded_bytes(path, MAX_IGNORE_FILE_BYTES).decode("utf-8", "replace")
+        except GhostHunterError:
+            return self.skip(f"{rel_dir}/.gitignore" if rel_dir else ".gitignore", "unreadable")
+        self.matcher.add(text, rel_dir, "gitignore")
+        return None
+
+    def run(self, root: Path, workspace: Path | None) -> None:
+        self.matcher.add("\n".join(self.config.ignore_patterns), "", "config")
+        # Every entry counts here, so a folder of a million symlinks also stops.
+        budget = self.config.max_files * 4
+        stack: list[tuple[Path, str, int]] = [(root, "", 0)]
+        while stack:
+            directory, rel_dir, depth = stack.pop()
+            entries = []
             try:
-                st = entry.stat(follow_symlinks=False)
+                with os.scandir(directory) as iterator:
+                    for entry in iterator:
+                        budget -= 1
+                        if budget < 0:
+                            self.stopped = "traversal limit reached"
+                            return
+                        entries.append(entry)
             except OSError:
-                result.skipped.append(SkippedItem(rel, "unreadable"))
+                self.skip(rel_dir or ".", "unreadable")
                 continue
-            mode = st.st_mode
-            if stat.S_ISLNK(mode):
-                result.skipped.append(SkippedItem(rel, "symlink_skipped"))
-                continue
-            is_dir = stat.S_ISDIR(mode)
-            if path_is_excluded_dir(entry.name, rel):
-                if is_dir:
-                    result.skipped.append(SkippedItem(rel, "excluded_dependency_dir"))
-                continue
-            if matcher.ignored(rel, is_dir):
-                source = matcher.last_source(rel, is_dir) or ""
-                origin = "gitignore" if source.endswith(".gitignore") else "config"
-                result.skipped.append(
-                    SkippedItem(rel, "ignored_by_gitignore" if origin == "gitignore" else "ignored_by_config")
-                )
-                continue
-            if is_dir:
-                if depth_of > config.max_depth:
-                    result.skipped.append(SkippedItem(rel, "depth_limit"))
+            entries.sort(key=lambda item: item.name)
+            self.directories += 1
+            self.load_ignore(directory, rel_dir)
+            children: list[tuple[Path, str, int]] = []
+            for entry in entries:
+                rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                path = Path(entry.path)
+                if has_unsafe_characters(entry.name):
+                    self.skip(rel, "unsafe_name")
                     continue
-                child_dirs.append((Path(entry.path), rel, depth_of))
-                continue
-            if not stat.S_ISREG(mode):
-                result.skipped.append(SkippedItem(rel, "special_file"))
-                continue
-            files_seen += 1
-            if files_seen > config.max_files:
-                result.skipped.append(SkippedItem(rel, "file_count_limit"))
-                continue
-            if st.st_size > config.max_file_bytes:
-                result.skipped.append(
-                    SkippedItem(rel, "oversized_file", f"{st.st_size} bytes")
-                )
-                continue
-            if _is_sample_binary(Path(entry.path)):
-                result.skipped.append(SkippedItem(rel, "binary_file"))
-                continue
-            if result.total_bytes + st.st_size > config.max_total_bytes:
-                result.skipped.append(SkippedItem(rel, "byte_budget_limit"))
-                continue
-            result.total_bytes += st.st_size
-            language = _language_for(entry.name)
-            result.counts[language] = result.counts.get(language, 0) + 1
-            result.languages[language] = result.languages.get(language, 0) + 1
-            if entry.name in MANIFEST_NAMES:
-                result.manifests.append(rel)
-            if any(rel.startswith(prefix) or rel == prefix for prefix in CONFIG_PREFIXES):
-                result.configs.append(rel)
-            if _SENSITIVE_NAME.search(entry.name):
-                result.sensitive_like_names.append(rel)
-        for item in reversed(child_dirs):
-            stack.append(item)
-
-    result.manifests.sort()
-    result.configs.sort()
-    result.sensitive_like_names.sort()
-    result.counts["total_files"] = sum(
-        count for language, count in result.counts.items() if language != "total_files"
-    )
-    result.counts["directories"] = result.directories
-    result.counts["skipped"] = len(result.skipped)
-    return result
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    self.skip(rel, "unreadable")
+                    continue
+                if stat.S_ISLNK(info.st_mode):
+                    self.skip(rel, "symlink")
+                    continue
+                is_dir = stat.S_ISDIR(info.st_mode)
+                if entry.name == ".git":
+                    self.skip(rel, "git_metadata")
+                    continue
+                if is_dir and workspace is not None and path == workspace:
+                    self.skip(rel, "ghost_hunter_workspace")
+                    continue
+                if is_dir and entry.name in DEFAULT_EXCLUDED_DIRS:
+                    self.skip(rel, "dependency_or_build_folder")
+                    continue
+                source = self.matcher.deciding_source(rel, is_dir)
+                if source is not None:
+                    self.skip(rel, f"ignored_by_{source}")
+                    continue
+                if is_dir:
+                    if depth + 1 > self.config.max_depth:
+                        self.skip(rel, "depth_limit")
+                    else:
+                        children.append((path, rel, depth + 1))
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    self.skip(rel, "special_file")
+                    continue
+                if self.files >= self.config.max_files:
+                    self.stopped = "file-count limit reached"
+                    return
+                self.file(path, entry.name, rel, info.st_size)
+            stack.extend(reversed(children))
 
 
-def describe_inventory(result: InventoryResult) -> list[str]:
-    """Plain-text lines for the CLI (paths and counts only, never contents)."""
-    lines = [
-        f"scope: {result.scope_root}",
-        f"scope id: {result.scope_id}",
-        f"generated: {result.generated_at}",
-        f"files examined: {result.counts.get('total_files', 0)}",
-        f"directories: {result.directories}",
-        f"text bytes counted: {result.total_bytes}",
-    ]
-    if result.languages:
-        langs = ", ".join(f"{name}={count}" for name, count in sorted(result.languages.items()))
-        lines.append(f"languages: {langs}")
-    if result.manifests:
-        lines.append(f"manifests ({len(result.manifests)}): {', '.join(result.manifests[:20])}")
-    if result.configs:
-        lines.append(f"ci/config ({len(result.configs)}): {', '.join(result.configs[:20])}")
-    if result.sensitive_like_names:
-        lines.append(
-            "sensitive-looking file names (contents not read for secrets): "
-            + ", ".join(result.sensitive_like_names[:20])
-        )
-    summary = result.skip_counts()
-    if summary:
-        rendered = ", ".join(f"{reason}={count}" for reason, count in sorted(summary.items()))
-        lines.append(f"skipped content ({len(result.skipped)}): {rendered}")
-    lines.append("code executed: no; file contents printed: no")
-    return lines
+#: Skips that mean "we wanted to look and could not", unlike an ignore rule.
+COVERAGE_GAPS = frozenset(
+    {"oversized_file", "byte_budget_limit", "depth_limit", "unreadable", "unsafe_name"}
+)
 
 
-def skipped_by_reason(result: InventoryResult, reason: str) -> Iterable[SkippedItem]:
-    return (item for item in result.skipped if item.reason == reason)
+def take_inventory(repo: str | Path, config: Config, workspace: Path | None = None) -> dict[str, Any]:
+    """Walk ``repo`` and return a JSON-ready record of metadata only."""
+    root = canonical_root(repo)
+    revision, note = read_revision(root)
+    walk = _Walk(config)
+    walk.run(root, workspace.resolve() if workspace is not None else None)
+    lists = {key: sorted(values) for key, values in walk.lists.items()}
+    gaps = sorted(reason for reason in walk.skip_counts if reason in COVERAGE_GAPS)
+    return {
+        "scope_id": scope_id_for(str(root)),
+        "root": clean_line(str(root), 1000),
+        "inventoried_at": utc_now(),
+        "revision": revision,
+        "revision_note": note,
+        "files": walk.files,
+        "directories": walk.directories,
+        "bytes": walk.total_bytes,
+        "languages": dict(sorted(walk.languages.items())),
+        **{key: values[:MAX_LISTED] for key, values in lists.items()},
+        "listed_totals": {key: len(values) for key, values in lists.items()},
+        "skip_counts": dict(sorted(walk.skip_counts.items())),
+        "skipped": walk.skipped,
+        "skipped_not_listed": sum(walk.skip_counts.values()) - len(walk.skipped),
+        "unusable_ignore_patterns": walk.matcher.unusable,
+        "stopped_early": walk.stopped,
+        "coverage_gaps": gaps,
+    }
