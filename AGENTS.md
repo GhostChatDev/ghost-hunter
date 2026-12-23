@@ -20,3 +20,4 @@
 - `lifecycle.py`: evidence, notes, verifications, status changes; `reports.py`: Markdown and JSON
 - `paths.py`: safe reads and path rules; `redact.py`: secret removal and escaping
 - `skills/<name>/SKILL.md`: twelve review guides; `docs/`: details; `tests/`: pytest
+- `completebuildplan.md`: what comes next, 12 steps, one pull request per step
