@@ -1,0 +1,36 @@
+{
+  "version": "1.99.0",
+  "results": [
+    {
+      "check_id": "python.lang.security.audit.synthetic-sql-string",
+      "path": "src/orders.py",
+      "start": {"line": 12, "col": 5, "offset": 210},
+      "end": {"line": 12, "col": 61, "offset": 266},
+      "extra": {
+        "message": "A query is built from a string. Use parameters.",
+        "severity": "ERROR",
+        "lines": "SYNTHETIC-SOURCE-LINE-THAT-MUST-NOT-BE-KEPT",
+        "fingerprint": "ignored",
+        "metadata": {
+          "category": "security",
+          "confidence": "LOW",
+          "cwe": ["CWE-89: SQL Injection"],
+          "references": ["https://example.invalid/sql"]
+        }
+      }
+    },
+    {
+      "check_id": "python.lang.security.audit.synthetic-debug",
+      "path": "./src/app.py",
+      "start": {"line": 3, "col": 1},
+      "end": {"line": 4, "col": 2},
+      "extra": {
+        "message": "Debug is on. password=Fake-Hunter-22 must not be stored.",
+        "severity": "WARNING",
+        "metadata": {}
+      }
+    }
+  ],
+  "errors": [],
+  "paths": {"scanned": ["src/orders.py", "src/app.py"]}
+}
