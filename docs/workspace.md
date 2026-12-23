@@ -25,10 +25,12 @@ it, a symlink, and a damaged workspace. It never repairs or resets one.
 | `schema_version` | 1 | must be 1 |
 | `workspace_name` | `ghost-hunter` | a label |
 | `actor` | `reviewer` | the name written into the history. It is not checked. |
-| `max_files` | see file | most files counted in an inventory |
-| `max_file_bytes`, `max_total_bytes`, `max_depth` | see file | other inventory limits |
-| `max_import_bytes`, `max_results` | see file | limits for one scanner report |
-| `max_evidence_bytes` | see file | limit for one evidence file |
+| `max_files` | 50000 | most files counted in an inventory |
+| `max_file_bytes` | 1 MB | a larger file is skipped and counted |
+| `max_total_bytes` | 2 GB | total size of the counted files. Only 1 KB of each is read. |
+| `max_depth` | 24 | folders inside folders |
+| `max_import_bytes`, `max_results` | 8 MB, 5000 | limits for one scanner report |
+| `max_evidence_bytes` | 256 KB | limit for one evidence file |
 | `ignore_patterns` | `[]` | extra ignore rules, in `.gitignore` style |
 | `default_severity` | `unknown` | used when the scanner's severity is not known |
 

@@ -62,8 +62,8 @@ class Config:
     #: Maximum size for one evidence file (bytes).
     max_evidence_bytes: int = 256_000
     #: Inventory limits.
-    max_files: int = 20_000
-    max_total_bytes: int = 40_000_000
+    max_files: int = 50_000
+    max_total_bytes: int = 2_000_000_000
     max_depth: int = 24
     #: Import limits.
     max_results: int = 5_000
